@@ -1,0 +1,181 @@
+stages:
+  - package
+  - build
+  - test
+  - notify
+
+default:
+  tags:
+    - security-runner
+
+include:
+  - template: Security/SAST.gitlab-ci.yml
+  - template: Security/Secret-Detection.gitlab-ci.yml
+  - template: Security/Container-Scanning.gitlab-ci.yml
+  - template: Jobs/SAST-IaC.gitlab-ci.yml
+
+
+variables:
+  MAVEN_OPTS: "-Dmaven.repo.local=${CI_PROJECT_DIR}/.m2/repository"
+  GIT_DEPTH: 0   # 👈 получаем полную историю репозитория
+  GIT_STRATEGY: fetch  # 👈 обязательно выкачиваем код
+  KICS_FILE_TYPES: "dockerfile,yaml" # для IaC sast чтобы указать какие типы файлов проверить
+
+kics-iac-sast:
+  stage: test
+  tags:
+    - security-runner
+  image:
+    name: registry.gitlab.com/security-products/kics:6
+    entrypoint: [""]
+  script:
+    - /analyzer run
+    - mv gl-sast-report.json iac-sast-report.json
+  artifacts:
+    reports:
+      sast: iac-sast-report.json
+    paths:
+      - iac-sast-report.json
+    expire_in: 1 week
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+
+build jar:
+  stage: package
+  image: maven:3.8.1-openjdk-17-slim
+  tags:
+    - security-runner
+  cache:
+    key: maven-${CI_COMMIT_REF_SLUG}
+    paths:
+      - ${CI_PROJECT_DIR}/.m2/repository
+    policy: pull-push
+  artifacts:
+    paths:
+      - target/*.jar
+    expire_in: 20 minutes
+  script:
+    - mvn package
+  only:
+    - staging
+
+build image:
+  stage: build
+  tags:
+    - security-runner
+  script:
+    # собираем и тегируем образом и latest, и коммит
+    - docker build --no-cache -t $CI_REGISTRY_IMAGE:latest -t $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA .
+    - docker login -u $CI_USER -p $CI_TOKEN $CI_REGISTRY
+    - docker push $CI_REGISTRY_IMAGE:latest
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA
+  only:
+    - staging
+
+sca:
+  stage: test
+  tags:
+    - security-runner
+  image:
+      name: owasp/dependency-check
+      entrypoint: [""]
+  allow_failure: true
+  cache:
+    key: dependency-check-cache
+    paths:
+      - .dependency-check/data
+    policy: pull-push
+  script:
+    - mkdir -p .dependency-check/data
+    - /usr/share/dependency-check/bin/dependency-check.sh --project "$CI_PROJECT_NAME" --out . --scan . --enableExperimental --nvdApiKey "$NVD_API_KEY" --failOnCVSS 7 -f GITLAB --data "$(pwd)/.dependency-check/data"
+  artifacts:
+    when: always
+    paths:
+      - dependency-check-gitlab.json
+    expire_in: 1 day
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+
+container_scanning:
+  stage: test
+  tags:
+    - security-runner
+  variables:
+    # указываем какой образ сканировать
+    CS_IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA
+  artifacts:
+    reports:
+      container_scanning: gl-container-scanning-report.json
+    paths:
+      - gl-container-scanning-report.json
+    expire_in: 1 week
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+
+convert_report:
+  stage: notify
+  tags:
+    - security-runner
+  image: python:3.11-alpine
+  needs:
+    - container_scanning
+    - secret_detection
+    - semgrep-sast
+    - sca
+    - kics-iac-sast
+  script:
+    - cat $CONVERTER > converter.py
+    - python converter.py
+  artifacts:
+    paths:
+      - security_report.md
+    expire_in: 1 week
+
+update_readme_with_scan:
+  stage: notify
+  tags: [security-runner]
+  image: alpine:3.20
+  needs:
+    - job: convert_report
+      artifacts: true
+  script:
+    - apk add --no-cache git
+    # Настройка git
+    - git config --global user.email "ci-bot@${CI_SERVER_FQDN}"
+    - git config --global user.name "CI Bot"
+
+    # Проверяем наличие README.md, если нет — создаем пустой
+    - |
+      if [ ! -f README.md ]; then
+        echo "# ${CI_PROJECT_NAME}" > README.md
+        echo "Создан автоматически пайплайном." >> README.md
+      fi
+
+    # Вставляем или заменяем блок отчёта
+    - |
+      if grep -q "<!-- scan-start -->" README.md; then
+        awk '
+          /<!-- scan-start -->/ {print; system("cat security_report.md"); f=1; next}
+          /<!-- scan-end -->/ {f=0}
+          !f
+        ' README.md > README.tmp && mv README.tmp README.md
+      else
+        echo -e "\n<!-- scan-start -->\n" >> README.md
+        cat security_report.md >> README.md
+        echo -e "\n<!-- scan-end -->\n" >> README.md
+      fi
+
+    # Проверяем изменения и пушим
+    - |
+      if git diff --quiet; then
+        echo "✅ README.md без изменений — пуш не нужен."
+      else
+        git add README.md
+        git commit -m "🔒 Обновление отчёта security_report [ci skip]"
+        echo "🔁 Выполняем git push..."
+        git push "https://${CI_USER}:${CI_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" "HEAD:${CI_COMMIT_REF_NAME}"
+      fi
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+
+    
